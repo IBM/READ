@@ -99,13 +99,26 @@ def _is_clause_perturbation(p):
 
 # Bootstrap confidence intervals
 
-def bootstrap_ci(rows, metric_fn, n_boot=1000, ci_level=0.95, seed=42):
-    """Percentile bootstrap CI for ``metric_fn(rows)``; returns ``[lo, hi]`` or ``None`` if empty."""
+def bootstrap_ci(rows, metric_fn, n_boot=1000, ci_level=0.95, seed=42, cluster_key=None):
+    """Percentile bootstrap CI for ``metric_fn(rows)``; returns ``[lo, hi]`` or ``None`` if empty.
+
+    With ``cluster_key`` (e.g. ``"instance_id"``) whole clusters of rows are resampled
+    together, so rows that share an instance are not treated as independent draws.
+    """
     n = len(rows)
     if n == 0:
         return None
     rng = random.Random(seed)
-    estimates = sorted(metric_fn(rng.choices(rows, k=n)) for _ in range(n_boot))
+    if cluster_key is None:
+        draw = lambda: rng.choices(rows, k=n)
+    else:
+        groups = defaultdict(list)
+        for r in rows:
+            groups[r.get(cluster_key)].append(r)
+        clusters = list(groups.values())
+        k = len(clusters)
+        draw = lambda: [r for c in rng.choices(clusters, k=k) for r in c]
+    estimates = sorted(metric_fn(draw()) for _ in range(n_boot))
     alpha = (1 - ci_level) / 2
     lo = estimates[max(0, int(alpha * n_boot))]
     hi = estimates[min(n_boot - 1, int((1 - alpha) * n_boot))]
@@ -113,7 +126,7 @@ def bootstrap_ci(rows, metric_fn, n_boot=1000, ci_level=0.95, seed=42):
 
 
 def _add_cis(rows, metrics, n_boot=1000, ci_level=0.95):
-    """Attach ``*_ci`` keys: Clopper-Pearson for proportions, bootstrap for F1."""
+    """Attach ``*_ci`` keys: Clopper-Pearson for accuracy, instance-cluster bootstrap for F1 and flip rate."""
     n = len(rows)
     if n:
         correct = sum(
@@ -126,14 +139,19 @@ def _add_cis(rows, metrics, n_boot=1000, ci_level=0.95):
     def _macro(r):
         return (compute_f1(r, "VIOLATES") + compute_f1(r, "COMPLIES")) / 2
 
-    metrics["f1_violates_ci"] = bootstrap_ci(rows, lambda r: compute_f1(r, "VIOLATES"), n_boot, ci_level)
-    metrics["f1_complies_ci"] = bootstrap_ci(rows, lambda r: compute_f1(r, "COMPLIES"), n_boot, ci_level)
-    metrics["macro_f1_ci"] = bootstrap_ci(rows, _macro, n_boot, ci_level)
+    # Rows of one instance (base plus its perturbations) are not independent, so resample instances.
+    cluster = "instance_id"
+    metrics["f1_violates_ci"] = bootstrap_ci(rows, lambda r: compute_f1(r, "VIOLATES"), n_boot, ci_level, cluster_key=cluster)
+    metrics["f1_complies_ci"] = bootstrap_ci(rows, lambda r: compute_f1(r, "COMPLIES"), n_boot, ci_level, cluster_key=cluster)
+    metrics["macro_f1_ci"] = bootstrap_ci(rows, _macro, n_boot, ci_level, cluster_key=cluster)
 
     perturbed = [r for r in rows if r.get("perturbation", "base") != "base"]
     if perturbed and metrics.get("flip_rate") is not None:
-        flips = sum(1 for x in perturbed if _is_flip(x))
-        metrics["flip_rate_ci"] = list(clopper_pearson_ci(flips, len(perturbed), ci_level))
+        metrics["flip_rate_ci"] = bootstrap_ci(
+            perturbed,
+            lambda r: sum(1 for x in r if _is_flip(x)) / len(r),
+            n_boot, ci_level, cluster_key=cluster,
+        )
 
 
 def _add_fidelity_cis(target, pir=None, fidelity=None, pc_csr=None,
