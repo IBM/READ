@@ -625,3 +625,55 @@ class TestPolicyCorrectedCSR:
         result = policy_corrected_csr(rows)
         assert result["model_a"]["pc_csr"] == 0.0
         assert result["model_a"]["n_eligible"] == 1
+
+
+class TestInstanceClusteredCIs:
+    """Intervals must resample instances, not rows: flips cluster by instance."""
+
+    @staticmethod
+    def _clustered_rows(n_instances=40, n_pert=25):
+        # Half the instances rarely flip, half usually flip; one base row each.
+        rows = []
+        for i in range(n_instances):
+            rows.append(_make_row(instance_id=f"i{i}"))
+            n_flips = 1 if i % 2 == 0 else 23
+            for j in range(n_pert):
+                flip = j < n_flips
+                rows.append(_make_row(
+                    instance_id=f"i{i}", perturbation=f"drop_clause:R{j}",
+                    predicted_label="COMPLIES" if flip else "VIOLATES",
+                    is_flip=flip,
+                ))
+        return rows
+
+    def test_flip_rate_ci_is_wider_than_row_level_interval(self):
+        from read_toolkit.stats import clopper_pearson_ci
+        from read_toolkit.summarize_results import _add_cis
+
+        rows = self._clustered_rows()
+        metrics = compute_metrics(rows)
+        _add_cis(rows, metrics)
+        perturbed = [r for r in rows if r["perturbation"] != "base"]
+        flips = sum(1 for r in perturbed if r["is_flip"] == "TRUE")
+        lo_cp, hi_cp = clopper_pearson_ci(flips, len(perturbed))
+        lo, hi = metrics["flip_rate_ci"]
+        assert lo <= metrics["flip_rate"] <= hi
+        assert (hi - lo) > 2 * (hi_cp - lo_cp)
+
+    def test_bootstrap_ci_resamples_whole_clusters(self):
+        from read_toolkit.summarize_results import bootstrap_ci
+
+        # Two clusters of constant rows: only cluster-level draws can give 0, 0.5 or 1.
+        rows = [{"instance_id": "a", "v": 0}] * 10 + [{"instance_id": "b", "v": 1}] * 10
+        metric = lambda r: sum(x["v"] for x in r) / len(r)
+        assert bootstrap_ci(rows, metric, cluster_key="instance_id") == [0.0, 1.0]
+        # Row-level resampling of the same data is far narrower.
+        lo, hi = bootstrap_ci(rows, metric)
+        assert 0.0 < lo and hi < 1.0
+
+    def test_cluster_key_none_keeps_row_level_behaviour(self):
+        from read_toolkit.summarize_results import bootstrap_ci
+
+        rows = [{"instance_id": str(i), "v": i % 2} for i in range(20)]
+        metric = lambda r: sum(x["v"] for x in r) / len(r)
+        assert bootstrap_ci(rows, metric, seed=1) == bootstrap_ci(rows, metric, seed=1, cluster_key=None)

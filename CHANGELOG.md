@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `read-summarize --bootstrap`: the F1 and flip-rate confidence intervals now resample
+  whole instances (`instance_id`) instead of individual rows, so they no longer
+  understate uncertainty when verdict flips cluster by instance.
+
 ## [0.1.0a1] - 2026-07-02
 
 ### Added
